@@ -283,7 +283,8 @@ def get_token(explicit):
 def collect_files(root):
     out = []
     for dp, dn, fn in os.walk(root):
-        dn[:] = [d for d in dn if d not in ("__pycache__", ".git")]
+        # .tmpdata = 本机临时产物目录（回归测试/自检留下的 `_t_ish.html` 等），非发布内容
+        dn[:] = [d for d in dn if d not in ("__pycache__", ".git", ".tmpdata")]
         for f in fn:
             if f in SKIP_NAMES:
                 continue
