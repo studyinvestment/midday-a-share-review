@@ -139,14 +139,47 @@ IM = {c: metrics(c) for c, _ in IDX}
 HM = {c: metrics(c) for c, _, _ in HOLD}
 
 # ================= 量能 =================
+# 【2026-12-07 缺陷 #47】旧实现用硬编码常数 0.565 推算全日量能：
+#     proj_full = am_v / 0.565 ; proj_vs_avg5 = proj_full / avg5 * 100
+# 该常数无注释、无推导、无数据引用；SKILL.md 正文另写「A股上午成交通常占全日约 55%–58%」，
+# 两者并存且都无来源。本机 98 个历史 midday_merged_*.json 全部为 11:30 采集，
+# 该参数在历史上从未被验证过一次（无一份收盘后采集的对照样本）。
+#
+# 实测方法与样本（可复现）：
+#   数据源 腾讯 5 分钟 K 线 ifzq.gtimg.cn/appstock/app/kline/mkline?param=CODE,m5,,400
+#          （注意：带 web. 前缀返回空数组，别踩）
+#   算法   按交易日把 m5 成交量累加，09:30–11:30 之和 ÷ 全日之和
+#   样本   2026-11-26 ~ 2026-12-04 共 7 个完整交易日
+#          剔除 11-27（下午异常放量，沪 45.98% / 深 46.69%，为离群值）
+#   结果   沪市 61.5%（6 日，区间 60.05–62.64）／深市 63.7%（6 日，区间 60.62–65.76）
+#   双验证 m5 累加全日量 vs 日 K vol 偏差 0.00%（14/14 项）
+#          m5 累加上午量 vs 分时 1130 累计值 偏差 0.000%（2/2 项）
+#
+# 沪深差异约 2.2pp（深市上午占比更高），故按市场分别取基线，不再共用单一常数。
+# 重新标定条件：累计满 20 个交易日、或出现连续 3 日落在区间外时重测。
+AM_SHARE_BASE = {"sh000001": 0.615, "sz399001": 0.637}      # 上午成交量占全日的中枢（实测）
+AM_SHARE_BAND = {"sh000001": (60.05, 62.64), "sz399001": (60.62, 65.76)}  # 6 日实测区间（下沿, 上沿）
+AM_SHARE_SRC = "2026-11-26~12-04 腾讯 5 分钟 K 线实测，沪 61.5% / 深 63.7%，已剔除 11-27 离群日"
+
+
 def vol_stat(code):
     k = kl.get(code, [])
     if len(k) < 6: return None
     prev5 = [x["vol"] for x in k[-6:-1]]
     avg5 = sum(prev5) / 5
     am_v = (mins.get(code, [{}])[-1] or {}).get("v", 0)
-    return {"avg5_full": avg5, "am_vol": am_v, "ratio": am_v / avg5 * 100 if avg5 else 0,
-            "proj_full": am_v / 0.565, "proj_vs_avg5": (am_v / 0.565) / avg5 * 100 if avg5 else 0,
+    # 原始指标：上午成交量 / 前 5 日全日均量。不含任何假设，报告里作为主指标并列展示。
+    ratio = am_v / avg5 * 100 if avg5 else 0
+    base = AM_SHARE_BASE.get(code, 0.615)
+    band = AM_SHARE_BAND.get(code, (60.05, 62.64))
+    # 归一化：把 ratio 折算到「全日量能 / 前5日均量」的刻度（100 = 与 5 日均量持平）。
+    # 除以的是**实测中枢**而非假设常数；ratio 与归一化值同时输出，读者可自行复核。
+    norm = ratio / (base * 100) * 100 if base else 0
+    # 分布判定：ratio 直接与实测区间比，用于交叉校验归一化结论是否自洽。
+    dist = "below" if ratio < band[0] else ("above" if ratio > band[1] else "inside")
+    return {"avg5_full": avg5, "am_vol": am_v, "ratio": ratio,
+            "am_share_base": base * 100, "am_share_band": band, "ratio_dist": dist,
+            "proj_full": am_v / base, "proj_vs_avg5": norm,
             "prev5": prev5, "dates": [x["date"] for x in k[-6:-1]]}
 
 VS = vol_stat("sh000001"); VZ = vol_stat("sz399001")
@@ -440,9 +473,19 @@ def compute_facts():
     # 2) 量能
     if VS:
         p = VS.get("proj_vs_avg5", 0)
-        reg = "shrunk" if p < 100 else ("flat" if p < 115 else "expanded")
-        F["volume_regime"] = {"value": reg, "metric": f"推算全日量能约前5日均量{p:.0f}%",
-                              "threshold": "<100缩量 / 100-115持平 / >115放量", "missing": False, "kind": "fact"}
+        # 【2026-12-07 缺陷 #47 附带修正】缩量下沿由 100 改为 95。
+        # 旧值 100 使「归一化 98%（≈持平）」也判为缩量，与紧随其后的展示数字自相矛盾
+        # （实测 output：「上午量能偏弱（缩量）（归一化全日约前5日均量 98%）」）——
+        # 属「文案与同段数字互斥」类缺陷（与 #38/#45/#48 同族）。
+        # 95 的含义：全日量能须低于前 5 日均量 5% 以上才算一档，避免把测量噪声当信号。
+        # 注：115 上沿沿用旧值、**未经实测标定**（6 日稳定期样本仅覆盖 97.6–101.9%），
+        #     待累计满 20 个交易日再统一标定，届时同步更新 SKILL.md 与本阈值。
+        reg = "shrunk" if p < 95 else ("flat" if p < 115 else "expanded")
+        # 判据台账须同时给出原始 ratio 与所用基线，否则「归一化值」无法被外部复核（缺陷 #47）
+        F["volume_regime"] = {"value": reg,
+                              "metric": (f"归一化全日量能约前5日均量{p:.0f}%"
+                                         f"（原始上午占比{VS.get('ratio', 0):.1f}%，基线{VS.get('am_share_base', 0):.1f}%）"),
+                              "threshold": "<95缩量 / 95-115持平 / >115放量", "missing": False, "kind": "fact"}
     else:
         F["volume_regime"] = {"missing": True, "kind": "fact"}
     # 3) 指数日内形态
@@ -860,7 +903,15 @@ def build_s05_note():
 def build_s06_note():
     top_streak = max(streaks) if streaks else 0
     top_name = next((r['name'] for r in multi if r.get('streak') == top_streak), "—")
-    s = (f"<b>情绪判读：赚钱效应{'显著恶化' if up_ratio < 40 else ('一般' if up_ratio < 55 else '尚可')}，"
+    # 【2026-12-07 缺陷 #48】原文案在 up_ratio < 40 时输出「赚钱效应显著恶化」。
+    # 「恶化」是**纵向比较词**（意味着比此前更差），但本函数只有当日横截面 up_ratio，
+    # 代码中没有任何前一日数据输入，原理上不可能知道是恶化还是改善——属措辞与判据错配。
+    # 实测反例：2026-12-07 up_ratio 24.64%（弱档）较 12-04 同口径 11.31% 是大幅回升，
+    # 报告却写「显著恶化」，方向与事实相反。
+    # 修法：一律改为横截面状态词（偏弱/一般/尚可）；纵向判断只在调用方显式传入基线时
+    # 才允许输出，本函数不接收基线，故永不输出方向性比较词。
+    _emo = "偏弱" if up_ratio < 40 else ("一般" if up_ratio < 55 else "尚可")
+    s = (f"<b>情绪判读：赚钱效应{_emo}，"
          f"涨停结构{'脆弱' if top_streak <= 3 else '尚可'}。</b>")
     # 「背离」只在指数与个股方向相反时才成立；同跌应叫「同步走弱」（2026-09-02 修正）
     # 2026-09-15 修复缺陷 #34：原 else 分支只覆盖「指数内部分化 × 个股普涨」（且带
@@ -1002,7 +1053,7 @@ def build_s08():
                       + _rel_txt + "，资金面是否转向需进一步验证，不宜据此直接抄底。"))
     # 量能（去"缺乏向上突破基础"因果，改为事实+条件；2026-09-08 按 regime 条件化开头措辞）
     risks.append(("中", "l-m", f"<b>{_VOL_RISK}</b>沪市上午成交量约为前5日全日均量的 {VS['ratio']:.1f}%，"
-                  f"推算全日约 {VS['proj_vs_avg5']:.0f}%；上攻需放量配合，否则更可能以震荡收敛为主。"))
+                  f"按实测基线归一后折合全日约 {VS['proj_vs_avg5']:.0f}%；上攻需放量配合，否则更可能以震荡收敛为主。"))
     top_streak = max(streaks) if streaks else 0
     # 连板高度（去"炸板率偏高/多数连板股盘中开板"硬编码，只陈述高度）
     risks.append(("中", "l-m", f"<b>连板高度仅 {top_streak} 板，题材接力意愿偏弱。</b>最高板 {top_streak} 板，"
@@ -1581,32 +1632,36 @@ body{{padding:9px;font-size:13px}} header{{padding:15px}} h1{{font-size:18px}}
 <div class="vol"><div class="vol-l">两市上午成交额</div><div class="vol-v">{am_amt_tot:,.0f}<span style="font-size:12px"> 亿</span></div>
 <div class="vol-s">沪市 {am_amt_sh:,.0f}亿 + 深市 {am_amt_sz:,.0f}亿</div></div>
 <div class="vol"><div class="vol-l">沪市上午成交量</div><div class="vol-v">{VS['am_vol']/1e4:,.0f}<span style="font-size:12px"> 万手</span></div>
-<div class="vol-s">占前5日全日均量 <b class="{'down' if VS['ratio']<58 else 'up'}">{VS['ratio']:.0f}%</b></div></div>
+<div class="vol-s">占前5日全日均量 <b class="{'down' if VS['ratio']<VS['am_share_base'] else 'up'}">{VS['ratio']:.0f}%</b></div></div>
 <div class="vol"><div class="vol-l">沪市前5日全日均量</div><div class="vol-v">{VS['avg5_full']/1e4:,.0f}<span style="font-size:12px"> 万手</span></div>
 <div class="vol-s">{VS['dates'][0]} ~ {VS['dates'][-1]}</div></div>
-<div class="vol"><div class="vol-l">按上午占比推算全日</div><div class="vol-v {'down' if VS['proj_vs_avg5']<100 else 'up'}">{VS['proj_vs_avg5']:.0f}%</div>
-<div class="vol-s">对比前5日均量（按上午占全日 56.5% 推算）</div></div>
+<div class="vol"><div class="vol-l">归一化全日量能</div><div class="vol-v {'down' if VS['proj_vs_avg5']<100 else 'up'}">{VS['proj_vs_avg5']:.0f}%</div>
+<div class="vol-s">对比前5日均量（基线：实测上午占全日 {VS['am_share_base']:.1f}%）</div></div>
 </div>
 <div class="tbl-wrap"><table>
-<thead><tr><th>市场</th><th>上午成交额</th><th>上午成交量</th><th>前5日全日均量</th><th>上午/前5日均量</th><th>推算全日/均量</th></tr></thead>
+<thead><tr><th>市场</th><th>上午成交额</th><th>上午成交量</th><th>前5日全日均量</th><th>上午/前5日均量</th><th>归一化全日/均量</th></tr></thead>
 <tbody>
 <tr><td class="nm">沪市（上证）</td><td class="num">{am_amt_sh:,.0f}亿</td><td class="num">{VS['am_vol']/1e4:,.0f}万手</td>
-<td class="num">{VS['avg5_full']/1e4:,.0f}万手</td><td class="num {'down' if VS['ratio']<58 else 'up'}">{VS['ratio']:.1f}%</td>
+<td class="num">{VS['avg5_full']/1e4:,.0f}万手</td><td class="num {'down' if VS['ratio']<VS['am_share_base'] else 'up'}">{VS['ratio']:.1f}%</td>
 <td class="num {'down' if VS['proj_vs_avg5']<100 else 'up'}">{VS['proj_vs_avg5']:.0f}%</td></tr>
 <tr><td class="nm">深市（深成指）</td><td class="num">{am_amt_sz:,.0f}亿</td><td class="num">{VZ['am_vol']/1e4:,.0f}万手</td>
-<td class="num">{VZ['avg5_full']/1e4:,.0f}万手</td><td class="num {'down' if VZ['ratio']<58 else 'up'}">{VZ['ratio']:.1f}%</td>
+<td class="num">{VZ['avg5_full']/1e4:,.0f}万手</td><td class="num {'down' if VZ['ratio']<VZ['am_share_base'] else 'up'}">{VZ['ratio']:.1f}%</td>
 <td class="num {'down' if VZ['proj_vs_avg5']<100 else 'up'}">{VZ['proj_vs_avg5']:.0f}%</td></tr>
 </tbody></table></div>
 <div class="note">
-<b>量能结论：{_VOL_LAB}（推算全日约前5日均量 {VS['proj_vs_avg5']:.0f}%），与指数{PAT_CY}同时出现。</b>两市上午合计成交 <b>{am_amt_tot:,.0f} 亿元</b>。
+<b>量能结论：{_VOL_LAB}（归一化全日约前5日均量 {VS['proj_vs_avg5']:.0f}%），与指数{PAT_CY}同时出现。</b>两市上午合计成交 <b>{am_amt_tot:,.0f} 亿元</b>。
 以成交量口径衡量（数据可精确比对）：沪市上午 {VS['am_vol']/1e4:,.0f} 万手，
 仅相当于前 5 个交易日<b>全日</b>均量（{VS['avg5_full']/1e4:,.0f} 万手）的 <b>{VS['ratio']:.1f}%</b>；
-深市为 <b>{VZ['ratio']:.1f}%</b>。A股上午成交通常占全日约 55%–58%，
-据此推算全日量能约为前 5 日均量的 <b>{VS['proj_vs_avg5']:.0f}%（沪）/ {VZ['proj_vs_avg5']:.0f}%（深）</b>，
+深市为 <b>{VZ['ratio']:.1f}%</b>。上午成交量占全日比例的基线为<b>实测值</b>而非假设——
+沪 {VS['am_share_base']:.1f}%（6 日区间 {VS['am_share_band'][0]:.2f}–{VS['am_share_band'][1]:.2f}%）／
+深 {VZ['am_share_base']:.1f}%（区间 {VZ['am_share_band'][0]:.2f}–{VZ['am_share_band'][1]:.2f}%），
+据此归一化后的全日量能约为前 5 日均量的 <b>{VS['proj_vs_avg5']:.0f}%（沪）/ {VZ['proj_vs_avg5']:.0f}%（深）</b>，
 {_VOL_TAIL}。<br>
 {DIVERG_NOTE}
 <span style="color:#64748b">口径说明：上午成交额取自分时数据 11:30 累计值（精确）；成交量对比采用日K成交量（精确）。
-因公开接口未提供历史分时成交额，故未做"上午 vs 历史同期上午"的成交额直接对比，改以成交量占比推算，结论方向一致。</span>
+因公开接口未提供历史分时成交额，故未做"上午 vs 历史同期上午"的成交额直接对比，改以成交量占比归一化，结论方向一致。
+<b>归一化基线为实测值</b>（{AM_SHARE_SRC}），非经验假设；归一化仅把「上午占比」换算到「全日/5日均量」的可比刻度，不产生新信息，
+原始「上午/前5日均量」列已并列展示，可独立复核。</span>
 </div>
 </div>
 
